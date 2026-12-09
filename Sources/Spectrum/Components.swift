@@ -1,6 +1,6 @@
 import SwiftUI
 
-// Shared look of the suite (from Mantainance and Scene): fixed measures, text tones that turn
+// Shared look of the suite (from Maintenance and Scene): fixed measures, text tones that turn
 // grey in an inactive window, larger toolbar icons, faint cards.
 
 enum Layout {
