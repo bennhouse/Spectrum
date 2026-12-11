@@ -11,6 +11,24 @@ enum Snapshots {
         let env = ProcessInfo.processInfo.environment
         guard let dir = env["SPECTRUM_SNAPSHOT"] else { return }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        // SPECTRUM_SNAPSHOT_ALL=1 also opens Help and Settings, through their menu items.
+        if env["SPECTRUM_SNAPSHOT_ALL"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                for title in ["Spectrum Help", "Settings…"] {
+                    for top in NSApp.mainMenu?.items ?? [] {
+                        guard let sub = top.submenu, let i = sub.items.firstIndex(where: { $0.title == title }) else { continue }
+                        sub.performActionForItem(at: i)
+                    }
+                }
+            }
+        }
+        // SPECTRUM_SNAPSHOT_SIZE=WxH: sets the main window's size (to check narrow layouts).
+        if let size = env["SPECTRUM_SNAPSHOT_SIZE"]?.split(separator: "x").compactMap({ Double($0) }), size.count == 2 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard let w = MainView.current?.window else { return }
+                w.setContentSize(NSSize(width: size[0], height: size[1]))
+            }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             MainActor.assumeIsolated {
                 // Which window has the focus (to check that nothing steals it).

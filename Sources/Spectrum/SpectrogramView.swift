@@ -4,7 +4,7 @@ import SwiftUI
 /// The spectrogram and everything around it, laid out like Spek's SpekSpectrogram::render: file
 /// name and properties above, time ruler below, frequency ruler on the left, the palette with the
 /// dB ruler on the right and the app name in the top right corner. Same measures; drawn with the
-/// system fonts and colours so it follows light and dark mode.
+/// system fonts and the fixed Studio Matte greys (Theme.swift), so the saved PNG matches the app.
 final class SpectrogramNSView: NSView {
     static let descFont = NSFont.systemFont(ofSize: 12)
     static let descLineH: CGFloat = ceil(descFont.ascender - descFont.descender)
@@ -32,9 +32,29 @@ final class SpectrogramNSView: NSView {
     var lower = -120 { didSet { needsDisplay = true } }
     var upper = 0 { didSet { needsDisplay = true } }
     var busy = false { didSet { needsDisplay = true } }
+    /// The seconds and frequencies on screen (zoom, log axis).
+    var timeRange: ClosedRange<Double>? { didSet { if timeRange != oldValue { needsDisplay = true } } }
+    var freqView: FrequencyView? { didSet { if freqView != oldValue { needsDisplay = true } } }
+    /// Values under the mouse come from here.
+    var spectrogram: Spectrogram?
+    var clips: [Int] = [] { didSet { if clips != oldValue { needsDisplay = true } } }
+    var playhead: Double? { didSet { if playhead != oldValue { needsDisplay = true } } }
+
     var onColumns: ((Int) -> Void)?
-    var onDrop: ((URL) -> Void)?
+    var onDrop: (([URL]) -> Void)?
     var onKey: ((Character) -> Void)?
+    /// A drag over the plot: the seconds and/or frequencies to zoom to.
+    var onZoom: ((ClosedRange<Double>?, ClosedRange<Double>?) -> Void)?
+    /// A click on the plot: play from there.
+    var onSeek: ((Double) -> Void)?
+    var onSpace: (() -> Void)?
+    var onEscape: (() -> Void)?
+
+    /// Set while the view is written to a PNG: no mouse readout, selection or playhead.
+    var exporting = false
+    private var hover: CGPoint? { didSet { needsDisplay = true } }
+    private var dragStart: CGPoint?
+    private var dragNow: CGPoint? { didSet { needsDisplay = true } }
 
     private var paletteImage: CGImage?
     private var dropHighlight = false { didSet { needsDisplay = true } }
@@ -46,6 +66,43 @@ final class SpectrogramNSView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         registerForDraggedTypes([.fileURL])
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect, .cursorUpdate], owner: self))
+    }
+
+    /// The plot's rectangle.
+    var plotArea: CGRect {
+        CGRect(x: Self.LPAD, y: Self.TPAD, width: bounds.width - Self.LPAD - Self.RPAD, height: bounds.height - Self.TPAD - Self.BPAD)
+    }
+    private var shownTime: ClosedRange<Double> { timeRange ?? 0...max(duration, 0.001) }
+    private var shownFreq: FrequencyView { freqView ?? FrequencyView(low: 0, high: max(Double(sampleRate) / 2, 1), log: false) }
+    private var hasPlot: Bool { path != nil && image != nil && duration > 0 && sampleRate > 0 }
+
+    private func time(atX x: CGFloat) -> Double {
+        let a = plotArea, t = shownTime
+        return t.lowerBound + Double((x - a.minX) / a.width) * (t.upperBound - t.lowerBound)
+    }
+    private func x(atTime s: Double) -> CGFloat {
+        let a = plotArea, t = shownTime
+        return a.minX + CGFloat((s - t.lowerBound) / (t.upperBound - t.lowerBound)) * a.width
+    }
+    private func frequency(atY y: CGFloat) -> Double {
+        let a = plotArea
+        return shownFreq.frequency(Double((a.maxY - y) / a.height))
+    }
+    private func y(atFrequency f: Double) -> CGFloat {
+        let a = plotArea
+        return a.maxY - CGFloat(shownFreq.fraction(f)) * a.height
+    }
+
+    /// The level (dB) the spectrogram holds at a time and frequency, when that column is done.
+    private func level(at t: Double, _ f: Double) -> Float? {
+        guard let s = spectrogram, sampleRate > 0, s.to > s.from else { return nil }
+        let frame = t * Double(sampleRate)
+        let c = Int((frame - Double(s.from)) / Double(s.to - s.from) * Double(s.columns))
+        guard c >= 0, c < s.columns, s.isDone(c) else { return nil }
+        let b = Int((f / (Double(sampleRate) / 2) * Double(s.bands - 1)).rounded())
+        guard b >= 0, b < s.bands else { return nil }
+        return s.values[c * s.bands + b]
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -83,31 +140,76 @@ final class SpectrogramNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-              let ch = event.characters?.first, "cCfFlLpPsSuUwW".contains(ch) else {
-            super.keyDown(with: event); return
-        }
+              let ch = event.characters?.first else { super.keyDown(with: event); return }
+        if ch == " " { onSpace?(); return }
+        if event.keyCode == 53 { onEscape?(); return }
+        guard "cCfFlLpPsSuUwW".contains(ch) else { super.keyDown(with: event); return }
         onKey?(ch)
     }
 
-    override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self) }
+    // MARK: Mouse: readout, drag to zoom, click to play
+
+    override func cursorUpdate(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if hasPlot && plotArea.contains(p) { NSCursor.crosshair.set() } else { NSCursor.arrow.set() }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        hover = hasPlot && plotArea.contains(p) ? p : nil
+        cursorUpdate(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hover = nil
+        NSCursor.arrow.set()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let p = convert(event.locationInWindow, from: nil)
+        dragStart = hasPlot && plotArea.contains(p) ? p : nil
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard dragStart != nil else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        let a = plotArea
+        dragNow = CGPoint(x: min(max(p.x, a.minX), a.maxX), y: min(max(p.y, a.minY), a.maxY))
+        hover = a.contains(p) ? p : nil
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { dragStart = nil; dragNow = nil }
+        guard let s = dragStart else { return }
+        guard let e = dragNow, abs(e.x - s.x) >= 6 || abs(e.y - s.y) >= 6 else {
+            onSeek?(time(atX: s.x)); return
+        }
+        // A mostly horizontal drag zooms time only, a mostly vertical one frequency only.
+        let wide = abs(e.x - s.x) >= 6, tall = abs(e.y - s.y) >= 6
+        let t = wide ? min(time(atX: s.x), time(atX: e.x))...max(time(atX: s.x), time(atX: e.x)) : nil
+        let f = tall ? min(frequency(atY: s.y), frequency(atY: e.y))...max(frequency(atY: s.y), frequency(atY: e.y)) : nil
+        onZoom?(t, f)
+    }
 
     // MARK: Drop (one file, as Spek)
 
-    private func droppedURL(_ info: NSDraggingInfo) -> URL? {
+    // One file opens here; several files or a folder go to the batch window.
+    private func droppedURLs(_ info: NSDraggingInfo) -> [URL]? {
         let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
-        guard let urls, urls.count == 1 else { return nil }
-        return urls[0]
+        guard let urls, !urls.isEmpty else { return nil }
+        return urls
     }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard droppedURL(sender) != nil else { return [] }
+        guard droppedURLs(sender) != nil else { return [] }
         dropHighlight = true
         return .copy
     }
     override func draggingExited(_ sender: NSDraggingInfo?) { dropHighlight = false }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         dropHighlight = false
-        guard let url = droppedURL(sender) else { return false }
-        onDrop?(url)
+        guard let urls = droppedURLs(sender) else { return false }
+        onDrop?(urls)
         return true
     }
 
@@ -128,11 +230,12 @@ final class SpectrogramNSView: NSView {
         let w = b.width, h = b.height
         let LPAD = Self.LPAD, TPAD = Self.TPAD, RPAD = Self.RPAD, BPAD = Self.BPAD, GAP = Self.GAP, RULER = Self.RULER
         let f = fonts
-        let primary = NSColor.labelColor, secondary = NSColor.secondaryLabelColor
+        let primary = NSColor.matteStrong, secondary = NSColor.matteSoft
         func height(_ font: NSFont) -> CGFloat { ceil(font.ascender - font.descender) }
         let normalH = height(f.normal), largeH = height(f.large), smallH = height(f.small)
         let area = CGRect(x: LPAD, y: TPAD, width: w - LPAD - RPAD, height: h - TPAD - BPAD)
         let radius: CGFloat = 6
+        let interactive = !exporting
 
         // App name and version, top right.
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
@@ -169,16 +272,17 @@ final class SpectrogramNSView: NSView {
         if path == nil || image == nil {
             let hint = path == nil ? "Drop an audio file here, or press ⌘O" : (busy ? "" : desc)
             let para = NSMutableParagraphStyle(); para.alignment = .center
-            let attrs: [NSAttributedString.Key: Any] = [.font: f.normal, .foregroundColor: NSColor.white.withAlphaComponent(0.55), .paragraphStyle: para]
+            let attrs: [NSAttributedString.Key: Any] = [.font: f.normal, .foregroundColor: NSColor.matteQuiet, .paragraphStyle: para]
             let s = hint as NSString
             let sz = s.boundingRect(with: CGSize(width: area.width - 20, height: area.height), options: [.usesLineFragmentOrigin], attributes: attrs)
             s.draw(with: CGRect(x: area.minX + 10, y: area.midY - sz.height / 2, width: area.width - 20, height: sz.height),
                    options: [.usesLineFragmentOrigin], attributes: attrs)
         }
-        // Hairline border.
-        ctx.addPath(CGPath(roundedRect: area.insetBy(dx: 0.25, dy: 0.25), cornerWidth: radius, cornerHeight: radius, transform: nil))
-        ctx.setStrokeColor((dropHighlight ? NSColor.controlAccentColor : NSColor.separatorColor).cgColor)
-        ctx.setLineWidth(dropHighlight ? 2 : 0.5)
+        // 1 pt `line` border; a dropped file lights it in `strong` (never the system blue).
+        let inset: CGFloat = dropHighlight ? 1 : 0.5
+        ctx.addPath(CGPath(roundedRect: area.insetBy(dx: inset, dy: inset), cornerWidth: radius, cornerHeight: radius, transform: nil))
+        ctx.setStrokeColor((dropHighlight ? NSColor.matteStrong : NSColor.matteLine).cgColor)
+        ctx.setLineWidth(dropHighlight ? 2 : 1)
         ctx.strokePath()
 
         if let path {
@@ -194,18 +298,33 @@ final class SpectrogramNSView: NSView {
         }
 
         let rulerAttrs: [NSAttributedString.Key: Any] = [.font: f.small, .foregroundColor: secondary]
-        ctx.setStrokeColor(NSColor.tertiaryLabelColor.cgColor)
+        ctx.setStrokeColor(NSColor.matteQuiet.cgColor)
         ctx.setLineWidth(1)
         if path != nil, image != nil, duration > 0 {
-            Ruler(x: LPAD, y: h - BPAD, pos: .bottom, sample: "00:00", factors: [1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800],
-                  min: 0, max: Int(duration), spacing: 1.5, scale: area.width / duration, offset: 0,
-                  format: { String(format: "%d:%02d", $0 / 60, $0 % 60) }).draw(ctx, rulerAttrs)
+            // Milliseconds, so a zoomed stretch gets tenths and hundredths.
+            let t = shownTime
+            let lo = Int((t.lowerBound * 1000).rounded()), hi = Int((t.upperBound * 1000).rounded())
+            let span = t.upperBound - t.lowerBound
+            let decimals = span >= 30 ? 0 : (span >= 3 ? 1 : 2)
+            let sample = decimals == 0 ? "00:00" : (decimals == 1 ? "00:00.0" : "00:00.00")
+            Ruler(x: LPAD, y: h - BPAD, pos: .bottom, sample: sample,
+                  factors: [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 30000, 60000, 120000, 300000, 600000, 1200000, 1800000],
+                  min: lo, max: hi, spacing: 1.5, scale: area.width / CGFloat(max(1, hi - lo)), offset: 0,
+                  format: { Self.clock($0, decimals: decimals) }).draw(ctx, rulerAttrs)
         }
         if path != nil, image != nil, sampleRate > 0 {
-            let freq = sampleRate / 2
-            Ruler(x: LPAD, y: TPAD, pos: .left, sample: "00 kHz", factors: [1000, 2000, 5000, 10000, 20000],
-                  min: 0, max: freq, spacing: 3, scale: area.height / CGFloat(freq), offset: 0,
-                  format: { "\($0 / 1000) kHz" }).draw(ctx, rulerAttrs)
+            let fv = shownFreq
+            let (f0, f1) = fv.drawn
+            if fv.log {
+                logRuler(ctx, rulerAttrs, f0, f1, area)
+            } else {
+                let lo = Int(f0.rounded()), hi = Int(f1.rounded())
+                let span = hi - lo
+                Ruler(x: LPAD, y: TPAD, pos: .left, sample: span >= 5000 ? "00 kHz" : "0.00 kHz",
+                      factors: [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000],
+                      min: lo, max: hi, spacing: 3, scale: area.height / CGFloat(max(1, span)), offset: 0,
+                      format: { Self.hertz($0, span: span) }).draw(ctx, rulerAttrs)
+            }
         }
 
         // The palette and the dB ruler.
@@ -218,14 +337,121 @@ final class SpectrogramNSView: NSView {
             ctx.interpolationQuality = .high
             ctx.draw(paletteImage, in: bar)
             ctx.restoreGState()
-            ctx.addPath(CGPath(roundedRect: bar.insetBy(dx: 0.25, dy: 0.25), cornerWidth: 3, cornerHeight: 3, transform: nil))
-            ctx.setStrokeColor(NSColor.separatorColor.cgColor); ctx.setLineWidth(0.5); ctx.strokePath()
+            ctx.addPath(CGPath(roundedRect: bar.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 3, cornerHeight: 3, transform: nil))
+            ctx.setStrokeColor(NSColor.matteLine.cgColor); ctx.setLineWidth(1); ctx.strokePath()
         }
-        ctx.setStrokeColor(NSColor.tertiaryLabelColor.cgColor)
+        ctx.setStrokeColor(NSColor.matteQuiet.cgColor)
         ctx.setLineWidth(1)
         Ruler(x: bar.maxX, y: TPAD, pos: .right, sample: "-00 dB", factors: [1, 2, 5, 10, 20, 50],
               min: -upper, max: -lower, spacing: 3, scale: area.height / CGFloat(lower - upper), offset: area.height,
               format: { "\(-$0) dB" }).draw(ctx, rulerAttrs)
+
+        guard hasPlot, area.width > 0, area.height > 0 else { return }
+        let t = shownTime
+        // Clipped stretches: short marks just above the plot.
+        if !clips.isEmpty, sampleRate > 0 {
+            ctx.setFillColor(NSColor.matteDanger.cgColor)
+            var lastX: CGFloat = -10
+            for c in clips {
+                let s = Double(c) / Double(sampleRate)
+                guard s >= t.lowerBound, s <= t.upperBound else { continue }
+                let x = (x(atTime: s) * 2).rounded() / 2
+                if x - lastX < 1.5 { continue }
+                ctx.fill(CGRect(x: x - 0.75, y: area.minY - 5, width: 1.5, height: 4))
+                lastX = x
+            }
+        }
+        guard interactive else { return }
+        // Selection while dragging.
+        if let s = dragStart, let e = dragNow {
+            let wide = abs(e.x - s.x) >= 6, tall = abs(e.y - s.y) >= 6
+            let r = CGRect(x: wide ? min(s.x, e.x) : area.minX, y: tall ? min(s.y, e.y) : area.minY,
+                           width: wide ? abs(e.x - s.x) : area.width, height: tall ? abs(e.y - s.y) : area.height)
+            ctx.setFillColor(NSColor(white: 1, alpha: 0.14).cgColor)
+            ctx.fill(r)
+            ctx.setStrokeColor(NSColor(white: 1, alpha: 0.8).cgColor)
+            ctx.setLineWidth(1)
+            ctx.stroke(r.insetBy(dx: 0.5, dy: 0.5))
+        }
+        // Playhead: a 1 pt line with a small triangle on top.
+        if let p = playhead, p >= t.lowerBound, p <= t.upperBound {
+            let x = (x(atTime: p) * 2).rounded() / 2
+            ctx.setFillColor(NSColor.matteStrong.cgColor)
+            ctx.fill(CGRect(x: x - 0.5, y: area.minY, width: 1, height: area.height))
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: x - 4.5, y: area.minY - 6))
+            ctx.addLine(to: CGPoint(x: x + 4.5, y: area.minY - 6))
+            ctx.addLine(to: CGPoint(x: x, y: area.minY))
+            ctx.closePath()
+            ctx.fillPath()
+        }
+        // Readout under the mouse: time, frequency and level, in a dark capsule.
+        if let hp = hover, dragNow == nil {
+            let s = time(atX: hp.x), f = frequency(atY: hp.y)
+            var text = "\(Self.clock(Int((s * 1000).rounded()), decimals: 2))   \(Self.hertz(Int(f.rounded()), span: 4999))"
+            if let v = level(at: s, f) { text += String(format: "   %.0f dB", max(v, -199)) }
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular), .foregroundColor: NSColor.matteStrong]
+            let str = text as NSString
+            let size = str.size(withAttributes: attrs)
+            let box = CGSize(width: ceil(size.width) + 16, height: 22)
+            var o = CGPoint(x: hp.x + 14, y: hp.y + 14)
+            if o.x + box.width > area.maxX { o.x = hp.x - 14 - box.width }
+            if o.y + box.height > area.maxY { o.y = hp.y - 14 - box.height }
+            let r = CGRect(origin: o, size: box)
+            let path = CGPath(roundedRect: r, cornerWidth: 11, cornerHeight: 11, transform: nil)
+            ctx.addPath(path)
+            ctx.setFillColor(NSColor(white: 0.09, alpha: 0.9).cgColor)
+            ctx.fillPath()
+            ctx.addPath(CGPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 10.5, cornerHeight: 10.5, transform: nil))
+            ctx.setStrokeColor(NSColor.matteLineStrong.cgColor)
+            ctx.setLineWidth(1)
+            ctx.strokePath()
+            str.draw(at: CGPoint(x: r.minX + 8, y: r.midY - size.height / 2), withAttributes: attrs)
+        }
+    }
+
+    /// Logarithmic frequency ruler: 1-2-5 steps (and 3), labels that would touch are left out.
+    private func logRuler(_ ctx: CGContext, _ attrs: [NSAttributedString.Key: Any], _ f0: Double, _ f1: Double, _ area: CGRect) {
+        let lineH = ("0" as NSString).size(withAttributes: attrs).height
+        var placed: [CGFloat] = []
+        func tick(_ f: Double, force: Bool) {
+            let y = y(atFrequency: f)
+            if !force, placed.contains(where: { abs($0 - y) < lineH * 1.6 }) { return }
+            placed.append(y)
+            let label = Self.hertz(Int(f.rounded()), span: f >= 1000 ? 5000 : 4999) as NSString
+            let s = label.size(withAttributes: attrs)
+            label.draw(at: CGPoint(x: area.minX - s.width - 10, y: y - s.height / 2), withAttributes: attrs)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: area.minX, y: y)); ctx.addLine(to: CGPoint(x: area.minX - 4, y: y))
+            ctx.strokePath()
+        }
+        tick(f0, force: true)
+        tick(f1, force: true)
+        var decade = 10.0
+        while decade < f1 {
+            for m in [1.0, 2, 3, 5] {
+                let f = decade * m
+                if f > f0 * 1.02, f < f1 / 1.02 { tick(f, force: false) }
+            }
+            decade *= 10
+        }
+    }
+
+    /// m:ss, with tenths or hundredths when zoomed in.
+    static func clock(_ ms: Int, decimals: Int) -> String {
+        let s = ms / 1000
+        switch decimals {
+        case 0: return String(format: "%d:%02d", s / 60, s % 60)
+        case 1: return String(format: "%d:%02d.%d", s / 60, s % 60, (ms % 1000) / 100)
+        default: return String(format: "%d:%02d.%02d", s / 60, s % 60, (ms % 1000) / 10)
+        }
+    }
+
+    /// kHz (whole when the span is wide), Hz below 1 kHz.
+    static func hertz(_ hz: Int, span: Int) -> String {
+        if span >= 5000 { return "\(Int((Double(hz) / 1000).rounded())) kHz" }
+        if hz < 1000 { return "\(hz) Hz" }
+        return String(format: span >= 500 ? "%.1f kHz" : "%.2f kHz", Double(hz) / 1000)
     }
 
     private func makePaletteImage() -> CGImage? {
@@ -285,10 +511,11 @@ struct Ruler {
         tick(ctx, attrs, min)
         tick(ctx, attrs, max)
         if factor > 0 {
-            var t = min + factor
+            // Ticks on round values (multiples of the factor), clear of both ends.
+            var t = (min / factor + 1) * factor
             while t < max {
                 if abs(scale * CGFloat(max - t)) < len * 1.2 { break }
-                tick(ctx, attrs, t)
+                if abs(scale * CGFloat(t - min)) >= len * 1.2 { tick(ctx, attrs, t) }
                 t += factor
             }
         }
@@ -323,8 +550,12 @@ struct SpectrogramView: NSViewRepresentable {
     func makeNSView(context: Context) -> SpectrogramNSView {
         let v = SpectrogramNSView()
         v.onColumns = { n in Task { @MainActor in model.setColumns(n) } }
-        v.onDrop = { url in Task { @MainActor in model.open(url) } }
+        v.onDrop = { urls in Task { @MainActor in Actions.open(urls) } }
         v.onKey = { k in Task { @MainActor in model.key(k) } }
+        v.onZoom = { t, f in Task { @MainActor in model.zoom(time: t, freq: f) } }
+        v.onSeek = { s in Task { @MainActor in model.play(at: s) } }
+        v.onSpace = { Task { @MainActor in model.playPause() } }
+        v.onEscape = { Task { @MainActor in model.zoomOut() } }
         MainView.current = v
         return v
     }
@@ -339,6 +570,11 @@ struct SpectrogramView: NSViewRepresentable {
         v.lower = model.lower
         v.upper = model.upper
         v.busy = model.busy
+        v.timeRange = model.timeRange
+        v.freqView = model.frequencyView
+        v.spectrogram = model.spectrogram
+        v.clips = model.levels?.clips ?? []
+        v.window?.invalidateCursorRects(for: v)
     }
 }
 

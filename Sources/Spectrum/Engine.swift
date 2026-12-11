@@ -19,6 +19,8 @@ enum WindowFunction: Int, CaseIterable {
 struct AudioInfo {
     var streams = 0
     var codec = ""
+    /// ffprobe's short name (flac, mp3, pcm_s16le…), to tell lossless codecs from lossy ones.
+    var codecName = ""
     var bitRate = 0
     var sampleRate = 0
     var bitsPerSample = 0
@@ -69,6 +71,7 @@ enum Probe {
         func dbl(_ v: Any?) -> Double? { (v as? String).flatMap { Double($0) } ?? (v as? Double) }
         let codecName = s["codec_name"] as? String ?? ""
         info.codec = (s["codec_long_name"] as? String) ?? codecName
+        info.codecName = codecName
         info.bitRate = int(s["bit_rate"])
         info.sampleRate = int(s["sample_rate"])
         info.bitsPerSample = int(s["bits_per_raw_sample"])
@@ -240,12 +243,16 @@ final class Spectrogram: @unchecked Sendable {
     let bands: Int
     let nfft: Int
     let window: WindowFunction
+    /// Frames of the stream the columns cover: the whole file, or the zoomed stretch.
+    let from: Int, to: Int
     let values: UnsafeMutablePointer<Float>
     private(set) var done: [Bool]
     private let lock = NSLock()
 
-    init(columns: Int, bits: Int, window: WindowFunction) {
+    init(columns: Int, bits: Int, window: WindowFunction, from: Int, to: Int) {
         self.columns = columns
+        self.from = from
+        self.to = to
         self.bits = bits
         nfft = 1 << bits
         bands = (1 << (bits - 1)) + 1
@@ -261,9 +268,10 @@ final class Spectrogram: @unchecked Sendable {
     func isDone(_ c: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return done[c] }
 
     /// Frames [a, b) of column `c` and where its FFTs end, as in Spek's worker.
-    func interval(_ c: Int, frames: Int) -> (Int, Int, [Int]) {
-        let a = Int(Int64(c) * Int64(frames) / Int64(columns))
-        let b = Int(Int64(c + 1) * Int64(frames) / Int64(columns))
+    func interval(_ c: Int) -> (Int, Int, [Int]) {
+        let span = Int64(to - from)
+        let a = from + Int(Int64(c) * span / Int64(columns))
+        let b = from + Int(Int64(c + 1) * span / Int64(columns))
         var ends: [Int] = []
         var p = a + nfft
         while p <= b { ends.append(p); p += nfft }
@@ -280,7 +288,7 @@ final class Spectrogram: @unchecked Sendable {
         let doneNow = done
         lock.unlock()
         for c in 0..<columns where !doneNow[c] {
-            let (_, b, ends) = interval(c, frames: frames)
+            let (_, b, ends) = interval(c)
             if pcm.available(ends[0] - nfft, b) { todo.append(c) }
         }
         if todo.isEmpty || cancelled() { return false }
@@ -316,7 +324,7 @@ final class Spectrogram: @unchecked Sendable {
                 for t in lo..<hi {
                     if cancelled() { return }
                     let c = todo[t]
-                    let (_, _, ends) = interval(c, frames: frames)
+                    let (_, _, ends) = interval(c)
                     acc.initialize(repeating: 0, count: bands)
                     for p in ends {
                         let s = p - n
@@ -354,25 +362,78 @@ final class Spectrogram: @unchecked Sendable {
     }
 }
 
-/// Builds the pixels of a spectrogram with a palette and a dynamic range.
+/// How the frequency axis is shown: the range on screen (Hz) and linear or logarithmic.
+struct FrequencyView: Equatable {
+    var low: Double
+    var high: Double
+    var log: Bool
+
+    /// Lowest frequency a logarithmic axis starts from.
+    static let logFloor = 20.0
+
+    /// The range actually drawn (a log axis can't start at 0 Hz).
+    var drawn: (Double, Double) { log ? (max(low, Self.logFloor), max(high, Self.logFloor * 2)) : (low, high) }
+
+    /// 0 at the bottom of the plot, 1 at the top.
+    func fraction(_ f: Double) -> Double {
+        let (lo, hi) = drawn
+        if log { return Foundation.log(max(f, lo) / lo) / Foundation.log(hi / lo) }
+        return (f - lo) / (hi - lo)
+    }
+
+    func frequency(_ fraction: Double) -> Double {
+        let (lo, hi) = drawn
+        if log { return lo * pow(hi / lo, fraction) }
+        return lo + fraction * (hi - lo)
+    }
+}
+
+/// Builds the pixels of a spectrogram with a palette and a dynamic range, for the frequencies in
+/// `freq` (`nyquist` is the top band): linear rows are the bands themselves, logarithmic rows are
+/// resampled from them.
 enum Painter {
-    static func image(_ s: Spectrogram, palette: Palette, lower: Int, upper: Int) -> CGImage? {
-        let w = s.columns, h = s.bands
-        guard w > 0, h > 0 else { return nil }
+    static func image(_ s: Spectrogram, palette: Palette, lower: Int, upper: Int, freq: FrequencyView, nyquist: Double) -> CGImage? {
+        let w = s.columns, bands = s.bands
+        guard w > 0, bands > 1, nyquist > 0 else { return nil }
+        // Fractional band of every output row, bottom row first.
+        var rowBand: [Float]
+        let (lo, hi) = freq.drawn
+        if freq.log {
+            let n = 1024
+            rowBand = (0..<n).map { y in
+                Float(freq.frequency((Double(y) + 0.5) / Double(n)) / nyquist * Double(bands - 1))
+            }
+        } else {
+            let b0 = max(0, Int((lo / nyquist * Double(bands - 1)).rounded(.down)))
+            let b1 = min(bands - 1, Int((hi / nyquist * Double(bands - 1)).rounded(.up)))
+            rowBand = (b0...max(b0, b1)).map { Float($0) }
+        }
+        let h = rowBand.count
         let lut = palette.table(1024)
         var pixels = [UInt32](repeating: 0, count: w * h)
         let range = Float(upper - lower)
-        let lo = Float(lower), up = Float(upper)
-        pixels.withUnsafeMutableBufferPointer { px in
-            let base = px.baseAddress!
-            DispatchQueue.concurrentPerform(iterations: min(8, w)) { part in
-                let per = (w + 7) / 8
-                for x in (part * per)..<min(w, (part + 1) * per) {
-                    let col = s.values + x * h
-                    for y in 0..<h {
-                        let v = min(up, max(lo, col[y]))
-                        let level = (v - lo) / range
-                        base[(h - 1 - y) * w + x] = lut[min(1023, Int(level * 1023 + 0.5))]
+        let lo32 = Float(lower), up = Float(upper)
+        let interpolate = freq.log
+        rowBand.withUnsafeBufferPointer { rows in
+            pixels.withUnsafeMutableBufferPointer { px in
+                let base = px.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: min(8, w)) { part in
+                    let per = (w + 7) / 8
+                    for x in (part * per)..<min(w, (part + 1) * per) {
+                        let col = s.values + x * bands
+                        for y in 0..<h {
+                            let fb = min(Float(bands - 1), max(0, rows[y]))
+                            var v: Float
+                            if interpolate {
+                                let i = Int(fb), t = fb - Float(i)
+                                v = i + 1 < bands ? col[i] * (1 - t) + col[i + 1] * t : col[i]
+                            } else {
+                                v = col[Int(fb)]
+                            }
+                            v = min(up, max(lo32, v))
+                            let level = (v - lo32) / range
+                            base[(h - 1 - y) * w + x] = lut[min(1023, Int(level * 1023 + 0.5))]
+                        }
                     }
                 }
             }

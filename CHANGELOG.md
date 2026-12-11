@@ -1,7 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.1
 
+- **Lossless check**: a badge above the spectrogram says whether the spectrum reaches the top of the band or stops at an encoder's cut-off (with the bitrate that cut-off is typical of), and flags lossless files made from a lossy one, and high-sample-rate files converted up from 44.1/48 kHz. A hint from the spectrum, not proof.
+- **Peak and clipping**: a badge with the highest sample in dBFS and the clipped stretches (3 or more samples in a row at full scale); each one is marked in red above the spectrogram.
+- **Readout under the pointer**: time, frequency and level (dB) where the mouse is.
+- **Zoom**: drag over the spectrogram, across for time, up or down for frequency, diagonally for both; the stretch is recomputed at full detail from the samples in memory. Esc zooms out a step, ⌘0 shows the whole file.
+- **Logarithmic frequency scale** (⌘L, also in Settings), for bass and voice.
+- **Playback**: click the spectrogram to play from there, Space to play or pause; a playhead follows the sound.
+- **Batch analysis** (⇧⌘O, or several files or a folder in Open or dropped on the window): a table with format, lossless check, peak and clips of every file; double-click a row to open it.
+- Studio Matte, like the suite's other pro tools: always dark, neutral greys, no system blue. A 40 pt bar takes the title bar's place (Open, Save, Help); Help and Settings in the same style, with neutral menus and steppers.
+- The saved PNG and `--render` use the same fixed greys as the window, whatever the system appearance.
+- Dark icon (the suite's variant for pro tools).
 - New icon, redrawn with the rest of the suite from one shared design (same glass parts, light, shadows and safe area on every icon).
 - No scroll bars in lists (with "Always show" they took space and changed the lists' width).
 - The file's properties (codec, kbps, Hz, channel, W, F) have room for two lines, kept even when no file is open, so the layout doesn't move and nothing is cut. A line breaks only after a comma, never inside a property.

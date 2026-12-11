@@ -4,11 +4,11 @@
 
 Spectrum shows the spectrogram of an audio file: drop a file on the window, and you see which frequencies it holds over time and how loud they are. It is the classic way to tell a real lossless file from an upscaled MP3 (the cut-off around 16–20 kHz), to spot clipping, hum or noise.
 
-Spectrum is a native macOS version of [Spek](https://github.com/alexkay/spek) by Alexander Kojevnikov and contributors. It works the same way, with the same layout, keys and analysis; the window, icons and colours follow macOS and the rest of the suite, and it is much faster to start and to analyse a file.
+Spectrum is a native macOS version of [Spek](https://github.com/alexkay/spek) by Alexander Kojevnikov and contributors. It works the same way, with the same layout, keys and analysis; the window and icon follow the suite's Studio Matte style for pro tools (always dark, neutral greys), and it is much faster to start and to analyse a file.
 
 ## How it works
 
-- **Open a file**: drop it on the window or the Dock icon, ⌘O, *Open With › Spectrum* in Finder, or `Spectrum FILE`. One file at a time, as Spek.
+- **Open a file**: drop it on the window or the Dock icon, ⌘O, *Open With › Spectrum* in Finder, or `Spectrum FILE`. Several files or a folder go to the batch analysis (below).
 - **The window** is laid out as in Spek: the file path and its properties at the top (stream, codec, bitrate or bit depth, sample rate, channel, FFT window size and function; two lines, broken only after a comma), the spectrogram in the middle with the time ruler below and the frequency ruler on the left, the palette with the dB ruler on the right.
 - **Save** (⌘S) writes the window as a PNG, named after the file.
 - **Keys**, as in Spek (lowercase forward, uppercase back); they are also in the **Spectrogram** menu:
@@ -23,16 +23,22 @@ Spectrum is a native macOS version of [Spek](https://github.com/alexkay/spek) by
 | `u` `U` | upper limit of the dynamic range, dBFS |
 | `p` `P` | palette (Spectrum, SoX, Mono) |
 
+- **Badges** in the top bar, once a file is analysed:
+  - *lossless check*: "Full band" when the spectrum reaches the top of the band; "Cut-off 16.0 kHz" when it stops sharply where lossy encoders cut (with the bitrate that cut-off is typical of); "Lossy source" when a lossless file (FLAC, WAV, ALAC…) has such a cut-off, so it was most likely made from an MP3 or AAC; "Roll-off" when it fades without a sharp edge (old or filtered recordings). It compares the level at 2–8 kHz with the top of the band and looks for a drop of 20 dB or more within about 1 kHz. A hint, not proof;
+  - *peak and clips*: the highest sample in dBFS and the clipped stretches (3 or more samples in a row at full scale), marked in red above the spectrogram.
+- **Mouse**: the pointer shows time, frequency and level (dB) where it is; a click plays from there (Space plays or pauses, a playhead follows the sound); a drag zooms in, across for time, up or down for frequency, diagonally for both. A time zoom recomputes that stretch at full detail from the samples in memory; Esc zooms out one step, ⌘0 shows the whole file.
+- **Logarithmic frequency scale** (⌘L, also in Settings): 20 Hz to the top on a log axis, more room for bass and voice.
+- **Batch analysis** (⇧⌘O, or several files or a folder in Open or dropped on the window): one row per audio file with its format, the lossless check, peak and clips; folders are searched inside. Files longer than about 24 minutes are judged on their first 24 minutes. Double-click a row to open it, right-click to show it in Finder.
 - **Settings** (⌘,) holds the same values with pickers and steppers, and they are remembered between launches. Spek's language setting and update check are gone: macOS sets the language and Spectrum never goes online.
-- **Help** (F1) lists the keys; **About** (⇧F1) credits Spek's authors.
+- **Help** (F1) lists the keys and mouse gestures; **About** (⇧F1) credits Spek's authors.
 
 ## What changed from Spek
 
 | | Spek 0.8.5 | Spectrum |
 | --- | --- | --- |
 | App | wxWidgets, Intel only (runs under Rosetta on Apple Silicon), 71 bundled libraries, 89 MB | native SwiftUI + AppKit, Apple Silicon, 21 MB |
-| Window | wxWidgets toolbar and dialogs | macOS window with unified toolbar, proxy icon, light and dark mode |
-| Spectrogram | drawn on black with white text | same layout, system fonts, rounded frame, follows the appearance; equal margins on both sides (Spek: 60 pt left, 90 pt right); one column per pixel on Retina screens (Spek: per point) |
+| Window | wxWidgets toolbar and dialogs | macOS window in the suite's Studio Matte style: always dark, a 40 pt bar with Open, Save and Help in place of the title bar |
+| Spectrogram | drawn on black with white text | same layout, system fonts, rounded frame, fixed neutral greys (in the app and in the saved PNG); equal margins on both sides (Spek: 60 pt left, 90 pt right); one column per pixel on Retina screens (Spek: per point) |
 | Analysis | one decoder, the whole file decoded again at every change | see below |
 
 **Faster.** Measured on this Mac from `open` to the window on screen: Spek 3.7 s after a while unused (18 s the very first time, while Rosetta translated it), 0.45 s right after quitting; Spectrum 0.55 s and 0.28 s. A 5-minute MP3 or FLAC is analysed in about 0.15 s:
@@ -66,6 +72,9 @@ Test modes:
 ```
 SPECTRUM_TOOLS=vendor/bin .build/release/Spectrum --render FILE OUT.png [WIDTH HEIGHT]   # no window; prints the timings
 SPECTRUM_TRACE=1 …                                                                        # also when each step ends
+SPECTRUM_LOG=1 SPECTRUM_ZOOM="30-38,0-8000" … --render …                                 # log scale, zoom (seconds, Hz); --render also prints the badges
+open --env SPECTRUM_BATCH=FILE:FOLDER… build/Spectrum.app                                 # starts a batch analysis
+SPECTRUM_SNAPSHOT_SIZE=400x340 · SPECTRUM_SNAPSHOT_ALL=1 · SPECTRUM_PLAYTEST=SECONDS       # window size, also Help and Settings, play one second
 open --env SPECTRUM_SNAPSHOT=<dir> --env SPECTRUM_OPEN=FILE build/Spectrum.app            # PNG of each window every second
 ```
 

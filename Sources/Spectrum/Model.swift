@@ -26,6 +26,25 @@ final class Model: ObservableObject {
     @Published var bits: Int { didSet { save(); restart() } }
     @Published var lower: Int { didSet { save(); repaint() } }
     @Published var upper: Int { didSet { save(); repaint() } }
+    /// Logarithmic frequency axis instead of Spek's linear one.
+    @Published var logScale: Bool { didSet { save(); repaint() } }
+
+    /// Zoom: the seconds and the frequencies (Hz) on screen; nil = all of them.
+    @Published private(set) var timeRange: ClosedRange<Double>?
+    @Published private(set) var freqRange: ClosedRange<Double>?
+    private var zoomStack: [(ClosedRange<Double>?, ClosedRange<Double>?)] = []
+
+    /// Is it really lossless: computed from the whole file once its analysis ends.
+    @Published private(set) var verdict: Verdict?
+    /// Peak level and clipped stretches of the stream.
+    @Published private(set) var levels: Levels?
+
+    /// Where playback is (seconds), and whether it runs.
+    /// Not published: it changes 30 times a second and goes straight to the view.
+    private(set) var playhead: Double? { didSet { MainView.current?.playhead = playhead } }
+    @Published private(set) var isPlaying = false
+    private let player = Player()
+    private var playTimer: Timer?
 
     private(set) var streams = 0
     private(set) var channels = 0
@@ -35,7 +54,10 @@ final class Model: ObservableObject {
     private var columns = 0
 
     private var job: Job?
-    private var spectrogram: Spectrogram?
+    /// The spectrogram on screen (the hover readout reads its values).
+    private(set) var spectrogram: Spectrogram?
+    private var verdictKey: (path: String, stream: Int, channel: Int)?
+    private var cachedLevels: (path: String, stream: Int, levels: Levels)?
     // The last file's probe and decoded samples, reused while only the view changes.
     private var cachedInfo: (path: String, stream: Int, info: AudioInfo)?
     private var cachedPCM: (path: String, stream: Int, pcm: PCM)?
@@ -54,24 +76,117 @@ final class Model: ObservableObject {
         let lo = max(Self.minRange, min(l, Self.maxRange - 1))
         lower = lo
         upper = max(lo + 1, min(u, Self.maxRange))
+        logScale = d.bool(forKey: "logScale")
     }
 
+    /// The command-line renderer changes settings for one picture only.
+    var persists = true
+
     private func save() {
+        guard persists else { return }
         let d = UserDefaults.standard
         d.set(palette.rawValue, forKey: "palette")
         d.set(window.rawValue, forKey: "window")
         d.set(bits, forKey: "bits")
         d.set(lower, forKey: "lower")
         d.set(upper, forKey: "upper")
+        d.set(logScale, forKey: "logScale")
+    }
+
+    var nyquist: Double { Double(sampleRate) / 2 }
+    /// The seconds on screen.
+    var shownTime: ClosedRange<Double> { timeRange ?? 0...max(duration, 0.001) }
+    /// The frequency axis on screen.
+    var frequencyView: FrequencyView {
+        FrequencyView(low: freqRange?.lowerBound ?? 0, high: freqRange?.upperBound ?? max(nyquist, 1), log: logScale)
+    }
+    var isZoomed: Bool { timeRange != nil || freqRange != nil }
+
+    // MARK: Zoom
+
+    /// Zooms to the given stretch (nil keeps that axis as it is); Zoom Out goes back step by step.
+    func zoom(time: ClosedRange<Double>?, freq: ClosedRange<Double>?) {
+        guard duration > 0, sampleRate > 0 else { return }
+        var t = timeRange, f = freqRange
+        if let time {
+            let lo = max(0, time.lowerBound), hi = min(duration, time.upperBound)
+            if hi - lo >= 0.05 { t = lo...hi }
+        }
+        if let freq {
+            let lo = max(0, freq.lowerBound), hi = min(nyquist, freq.upperBound)
+            if hi - lo >= 100 { f = lo...hi }
+        }
+        guard t != timeRange || f != freqRange else { return }
+        zoomStack.append((timeRange, freqRange))
+        apply(t, f)
+    }
+
+    func zoomOut() {
+        guard let (t, f) = zoomStack.popLast() else { resetZoom(); return }
+        apply(t, f)
+    }
+
+    func resetZoom() {
+        zoomStack.removeAll()
+        apply(nil, nil)
+    }
+
+    private func apply(_ t: ClosedRange<Double>?, _ f: ClosedRange<Double>?) {
+        let timeChanged = t != timeRange
+        timeRange = t
+        freqRange = f
+        if timeChanged { restart() } else { repaint() }
+    }
+
+    // MARK: Playback
+
+    /// Plays from `seconds` (the playhead, or the start of the view, when nil).
+    func play(at seconds: Double? = nil) {
+        guard let path, duration > 0 else { return }
+        let from = min(max(0, seconds ?? playhead.flatMap { $0 < duration - 0.05 ? $0 : nil } ?? shownTime.lowerBound), duration)
+        let pcm = cachedPCM.flatMap { $0.path == path && $0.stream == stream ? $0.pcm : nil }
+        guard player.play(url: URL(fileURLWithPath: path), pcm: pcm, sampleRate: sampleRate, at: from) else {
+            NSSound.beep(); return
+        }
+        playhead = from
+        isPlaying = true
+        playTimer?.invalidate()
+        playTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    func pause() {
+        player.pause()
+        tick()
+    }
+
+    func playPause() { isPlaying ? pause() : play() }
+
+    private func tick() {
+        playhead = player.time ?? playhead
+        if isPlaying != player.isPlaying { isPlaying = player.isPlaying }
+        if !isPlaying { playTimer?.invalidate(); playTimer = nil }
+    }
+
+    private func stopPlayback() {
+        player.stop()
+        playTimer?.invalidate(); playTimer = nil
+        isPlaying = false
+        playhead = nil
     }
 
     var fileName: String? { path.map { ($0 as NSString).lastPathComponent } }
 
     func open(_ url: URL) {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
+        stopPlayback()
         path = url.path
         stream = 0
         channel = 0
+        zoomStack.removeAll()
+        timeRange = nil
+        freqRange = nil
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
         restart()
     }
@@ -83,7 +198,7 @@ final class Model: ObservableObject {
     }
 
     func resetDefaults() {
-        palette = .default; window = .hann; bits = 11; lower = -120; upper = 0
+        palette = .default; window = .hann; bits = 11; lower = -120; upper = 0; logScale = false
     }
 
     /// Spek's keys: c/C channel, f/F window function, l/L lower limit, p/P palette,
@@ -98,8 +213,8 @@ final class Model: ObservableObject {
         case "L": lower = max(lower - 1, Self.minRange)
         case "p": palette = Palette(rawValue: (palette.rawValue + 1) % 3)!
         case "P": palette = Palette(rawValue: (palette.rawValue + 2) % 3)!
-        case "s": if streams > 0 { stream = (stream + 1) % streams; channel = 0; restart() }
-        case "S": if streams > 0 { stream = (stream - 1 + streams) % streams; channel = 0; restart() }
+        case "s": if streams > 0 { stopPlayback(); stream = (stream + 1) % streams; channel = 0; restart() }
+        case "S": if streams > 0 { stopPlayback(); stream = (stream - 1 + streams) % streams; channel = 0; restart() }
         case "u": upper = min(upper + 1, Self.maxRange)
         case "U": upper = max(upper - 1, lower + 1)
         case "w": bits = min(bits + 1, Self.maxBits)
@@ -112,9 +227,9 @@ final class Model: ObservableObject {
 
     private func repaint() {
         guard let s = spectrogram else { return }
-        let p = palette, l = lower, u = upper
+        let p = palette, l = lower, u = upper, fv = frequencyView, nyq = nyquist
         DispatchQueue.global(qos: .userInteractive).async {
-            let img = Painter.image(s, palette: p, lower: l, upper: u)
+            let img = Painter.image(s, palette: p, lower: l, upper: u, freq: fv, nyquist: nyq)
             DispatchQueue.main.async { if self.spectrogram === s { self.image = img } }
         }
     }
@@ -132,6 +247,10 @@ final class Model: ObservableObject {
         let pcm0 = cachedPCM.flatMap { $0.path == path && $0.stream == stream && $0.pcm.plane(channel: channel) != nil ? $0.pcm : nil }
         // Keep the old picture until the first new columns arrive, unless it's another file.
         if info0 == nil { image = nil; spectrogram = nil }
+        if let k = verdictKey, k.path != path || k.stream != stream || k.channel != channel { verdict = nil; verdictKey = nil }
+        let levels0 = cachedLevels.flatMap { $0.path == path && $0.stream == stream ? $0.levels : nil }
+        levels = levels0
+        let range = timeRange
         let started = Date()
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -152,7 +271,10 @@ final class Model: ObservableObject {
             let frames = Int(info.duration * Double(info.sampleRate))
             guard frames > 0 else { return }
 
-            let spec = Spectrogram(columns: columns, bits: bits, window: window)
+            let from = range.map { max(0, min(frames - 1, Int($0.lowerBound * Double(info.sampleRate)))) } ?? 0
+            let to = range.map { max(from + 1, min(frames, Int($0.upperBound * Double(info.sampleRate)))) } ?? frames
+            let spec = Spectrogram(columns: columns, bits: bits, window: window, from: from, to: to)
+            var scanned: Levels? = levels0 == nil ? Levels() : nil
             var slices = frames > info.sampleRate * 20 ? min(8, Tools.performanceCores) : 1
             // Slices decoded at once: one per performance core for anything longer than 20 s.
             // WMA doesn't seek to the exact sample: decoded in one piece, so columns line up as in Spek.
@@ -165,7 +287,7 @@ final class Model: ObservableObject {
             /// would slow the decoders down); everything left is done at once at the end.
             func process(_ pcm: PCM, decode: Bool) -> Bool {
                 let signal = DispatchSemaphore(value: 0)
-                let finished = Atomic()
+                let finished = Flag()
                 if decode {
                     let decoder = Decoder()
                     job.decoder = decoder
@@ -190,8 +312,8 @@ final class Model: ObservableObject {
                     lastPass = Date()
                     let changed = spec.compute(pcm: pcm, channel: channel, workers: end ? 0 : 2) { job.isCancelled }
                     if changed {
-                        let (p, l, u) = DispatchQueue.main.sync { (self.palette, self.lower, self.upper) }
-                        let img = Painter.image(spec, palette: p, lower: l, upper: u)
+                        let (p, l, u, fv) = DispatchQueue.main.sync { (self.palette, self.lower, self.upper, self.frequencyView) }
+                        let img = Painter.image(spec, palette: p, lower: l, upper: u, freq: fv, nyquist: Double(info.sampleRate) / 2)
                         DispatchQueue.main.async {
                             guard self.job === job else { return }
                             self.spectrogram = spec
@@ -206,32 +328,52 @@ final class Model: ObservableObject {
             var cachePCM: PCM?
             if let pcm0 {
                 guard process(pcm0, decode: false) else { return }
+                scanned?.scan(pcm0.planes, frames: pcm0.frames)
             } else if frames <= Self.longFrames {
                 // Keep every channel when it fits in about 384 MB, otherwise just this one.
                 let all = frames * info.channels <= 96_000_000
                 let pcm = PCM(frames: frames, channels: info.channels, kept: all ? Array(0..<info.channels) : [channel], slices: slices)
                 guard process(pcm, decode: true) else { return }
-                if pcm.complete { cachePCM = pcm }
+                if pcm.complete {
+                    cachePCM = pcm
+                    scanned?.scan(pcm.planes, frames: pcm.frames)
+                } else {
+                    scanned = nil
+                }
             } else {
                 // Very long files (Spek streams them): decoded a stretch of columns at a time, about
                 // 16 M samples each (6 minutes at 44.1 kHz), so memory stays small. Not kept.
-                var c0 = 0
+                // Levels only when the whole file goes through (not zoomed), from this channel.
+                if range != nil { scanned = nil }
+                scanned?.onlyChannel = info.channels > 1 ? channel : nil
+                var c0 = 0, scannedTo = 0
                 while c0 < columns {
-                    let lo = max(0, spec.interval(c0, frames: frames).2[0] - spec.nfft)
+                    let lo = max(0, spec.interval(c0).2[0] - spec.nfft)
                     var c1 = c0 + 1
-                    while c1 < columns, spec.interval(c1, frames: frames).1 - lo <= Self.stretchFrames { c1 += 1 }
-                    let hi = min(frames, spec.interval(c1 - 1, frames: frames).1)
+                    while c1 < columns, spec.interval(c1).1 - lo <= Self.stretchFrames { c1 += 1 }
+                    let hi = min(frames, spec.interval(c1 - 1).1)
                     let pcm = PCM(frames: hi - lo, channels: info.channels, kept: [channel], slices: slices, base: lo, total: frames)
                     guard process(pcm, decode: true) else { return }
+                    // Stretches overlap by one FFT: each sample is scanned once.
+                    if hi > scannedTo {
+                        let skip = max(0, scannedTo - lo)
+                        scanned?.scan(pcm.planes.map { $0 + skip }, frames: hi - lo - skip, offset: lo + skip)
+                        scannedTo = hi
+                    }
                     c0 = c1
                 }
             }
             if job.isCancelled { return }
             trace("computed", started)
+            // The verdict needs the whole file: only from an analysis that isn't zoomed in time.
+            let verdict = range == nil && spec.finishedCount == columns
+                ? Verdict.judge(Profile.from(spec, nyquist: Double(info.sampleRate) / 2), codecName: info.codecName) : nil
             let elapsed = Date().timeIntervalSince(started)
             DispatchQueue.main.async {
                 guard self.job === job else { return }
                 if let cachePCM { self.cachedPCM = (path, stream, cachePCM) }
+                if let verdict { self.verdict = verdict; self.verdictKey = (path, stream, channel) }
+                if let scanned { self.levels = scanned; self.cachedLevels = (path, stream, scanned) }
                 self.busy = false
                 self.onFinished?(elapsed)
             }
@@ -269,7 +411,7 @@ final class Job: @unchecked Sendable {
     func cancel() { lock.lock(); cancelled = true; let d = decoder; lock.unlock(); d?.cancel() }
 }
 
-final class Atomic: @unchecked Sendable {
+final class Flag: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
     var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
