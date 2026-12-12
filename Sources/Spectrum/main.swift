@@ -51,7 +51,9 @@ struct SpectrumApp: App {
                 }
                 Section {
                     Toggle("Logarithmic Frequency Scale", isOn: $model.logScale).keyboardShortcut("l", modifiers: .command)
-                    Button("Zoom Out") { model.zoomOut() }.keyboardShortcut(.escape, modifiers: []).disabled(!model.isZoomed)
+                    Button(model.hasCursor || model.isPlaying ? "Stop and Remove Cursor" : "Zoom Out") { model.escape() }
+                        .keyboardShortcut(.escape, modifiers: [])
+                        .disabled(!model.hasCursor && !model.isPlaying && !model.isZoomed)
                     Button("Reset Zoom") { model.resetZoom() }.keyboardShortcut("0", modifiers: .command).disabled(!model.isZoomed)
                 }
                 Section {

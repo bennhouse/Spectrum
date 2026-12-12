@@ -45,8 +45,9 @@ final class SpectrogramNSView: NSView {
     var onKey: ((Character) -> Void)?
     /// A drag over the plot: the seconds and/or frequencies to zoom to.
     var onZoom: ((ClosedRange<Double>?, ClosedRange<Double>?) -> Void)?
-    /// A click on the plot: play from there.
+    /// A click on the plot places the cursor there; a double click plays from there.
     var onSeek: ((Double) -> Void)?
+    var onPlayAt: ((Double) -> Void)?
     var onSpace: (() -> Void)?
     var onEscape: (() -> Void)?
 
@@ -183,7 +184,8 @@ final class SpectrogramNSView: NSView {
         defer { dragStart = nil; dragNow = nil }
         guard let s = dragStart else { return }
         guard let e = dragNow, abs(e.x - s.x) >= 6 || abs(e.y - s.y) >= 6 else {
-            onSeek?(time(atX: s.x)); return
+            if event.clickCount >= 2 { onPlayAt?(time(atX: s.x)) } else { onSeek?(time(atX: s.x)) }
+            return
         }
         // A mostly horizontal drag zooms time only, a mostly vertical one frequency only.
         let wide = abs(e.x - s.x) >= 6, tall = abs(e.y - s.y) >= 6
@@ -388,12 +390,17 @@ final class SpectrogramNSView: NSView {
         // Readout under the mouse: time, frequency and level, in a dark capsule.
         if let hp = hover, dragNow == nil {
             let s = time(atX: hp.x), f = frequency(atY: hp.y)
-            var text = "\(Self.clock(Int((s * 1000).rounded()), decimals: 2))   \(Self.hertz(Int(f.rounded()), span: 4999))"
-            if let v = level(at: s, f) { text += String(format: "   %.0f dB", max(v, -199)) }
+            // Three fields in columns of fixed width (from the widest value each can take), so the
+            // capsule doesn't change size as the values change.
+            let fields = [Self.clock(Int((s * 1000).rounded()), decimals: 2),
+                          Self.hertz(Int(f.rounded()), span: 4999),
+                          level(at: s, f).map { String(format: "%.0f dB", max($0, -199)) } ?? "– dB"]
+            let samples = [duration >= 600 ? "00:00.00" : "0:00.00", "00.0 kHz", "-000 dB"]
             let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular), .foregroundColor: NSColor.matteStrong]
-            let str = text as NSString
-            let size = str.size(withAttributes: attrs)
-            let box = CGSize(width: ceil(size.width) + 16, height: 22)
+            let widths = samples.map { ceil(($0 as NSString).size(withAttributes: attrs).width) }
+            let gap: CGFloat = 14
+            let textH = ("0" as NSString).size(withAttributes: attrs).height
+            let box = CGSize(width: widths.reduce(0, +) + gap * 2 + 20, height: 22)
             var o = CGPoint(x: hp.x + 14, y: hp.y + 14)
             if o.x + box.width > area.maxX { o.x = hp.x - 14 - box.width }
             if o.y + box.height > area.maxY { o.y = hp.y - 14 - box.height }
@@ -406,7 +413,14 @@ final class SpectrogramNSView: NSView {
             ctx.setStrokeColor(NSColor.matteLineStrong.cgColor)
             ctx.setLineWidth(1)
             ctx.strokePath()
-            str.draw(at: CGPoint(x: r.minX + 8, y: r.midY - size.height / 2), withAttributes: attrs)
+            // Time on the left of its column, frequency and level on the right of theirs.
+            var x = r.minX + 10
+            for (i, field) in fields.enumerated() {
+                let w = (field as NSString).size(withAttributes: attrs).width
+                let fx = i == 0 ? x : x + widths[i] - w
+                (field as NSString).draw(at: CGPoint(x: fx, y: r.midY - textH / 2), withAttributes: attrs)
+                x += widths[i] + gap
+            }
         }
     }
 
@@ -553,9 +567,10 @@ struct SpectrogramView: NSViewRepresentable {
         v.onDrop = { urls in Task { @MainActor in Actions.open(urls) } }
         v.onKey = { k in Task { @MainActor in model.key(k) } }
         v.onZoom = { t, f in Task { @MainActor in model.zoom(time: t, freq: f) } }
-        v.onSeek = { s in Task { @MainActor in model.play(at: s) } }
+        v.onSeek = { s in Task { @MainActor in model.placeCursor(s) } }
+        v.onPlayAt = { s in Task { @MainActor in model.play(at: s) } }
         v.onSpace = { Task { @MainActor in model.playPause() } }
-        v.onEscape = { Task { @MainActor in model.zoomOut() } }
+        v.onEscape = { Task { @MainActor in model.escape() } }
         MainView.current = v
         return v
     }

@@ -41,8 +41,15 @@ final class Model: ObservableObject {
 
     /// Where playback is (seconds), and whether it runs.
     /// Not published: it changes 30 times a second and goes straight to the view.
-    private(set) var playhead: Double? { didSet { MainView.current?.playhead = playhead } }
+    private(set) var playhead: Double? {
+        didSet {
+            MainView.current?.playhead = playhead
+            if hasCursor != (playhead != nil) { hasCursor = playhead != nil }
+        }
+    }
     @Published private(set) var isPlaying = false
+    /// A cursor is on the spectrogram (placed with a click, or left by playback).
+    @Published private(set) var hasCursor = false
     private let player = Player()
     private var playTimer: Timer?
 
@@ -140,10 +147,11 @@ final class Model: ObservableObject {
 
     // MARK: Playback
 
-    /// Plays from `seconds` (the playhead, or the start of the view, when nil).
+    /// Plays from `seconds`, or from the cursor, or from the start when there is no cursor
+    /// (or it was left at the end).
     func play(at seconds: Double? = nil) {
         guard let path, duration > 0 else { return }
-        let from = min(max(0, seconds ?? playhead.flatMap { $0 < duration - 0.05 ? $0 : nil } ?? shownTime.lowerBound), duration)
+        let from = min(max(0, seconds ?? playhead.flatMap { $0 < duration - 0.05 ? $0 : nil } ?? 0), duration)
         let pcm = cachedPCM.flatMap { $0.path == path && $0.stream == stream ? $0.pcm : nil }
         guard player.play(url: URL(fileURLWithPath: path), pcm: pcm, sampleRate: sampleRate, at: from) else {
             NSSound.beep(); return
@@ -162,6 +170,17 @@ final class Model: ObservableObject {
     }
 
     func playPause() { isPlaying ? pause() : play() }
+
+    /// A click on the spectrogram: the cursor goes there (playback, if running, jumps there too).
+    func placeCursor(_ seconds: Double) {
+        guard path != nil, duration > 0 else { return }
+        if isPlaying { play(at: seconds) } else { playhead = min(max(0, seconds), duration) }
+    }
+
+    /// Esc: stops playback and removes the cursor; with no cursor, zooms out a step.
+    func escape() {
+        if isPlaying || playhead != nil { stopPlayback() } else if isZoomed { zoomOut() }
+    }
 
     private func tick() {
         playhead = player.time ?? playhead

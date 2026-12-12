@@ -99,7 +99,7 @@ final class Batch: ObservableObject {
                       base: 0, total: max(frames, Int(info.duration * Double(info.sampleRate))))
         Decoder().decode(path: url.path, stream: 0, info: info, into: pcm) {}
         let nyq = Double(info.sampleRate) / 2
-        let verdict = Profile.from(plane: pcm.planes[0], frames: frames, nyquist: nyq).map { Verdict.judge($0, codecName: info.codecName) }
+        let verdict = Profile.from(plane: pcm.planes[0], frames: frames, nyquist: nyq).flatMap { Verdict.judge($0, codecName: info.codecName) }
         var levels = Levels()
         levels.scan(pcm.planes, frames: frames)
         return (format, verdict, levels, nil)

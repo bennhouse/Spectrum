@@ -5,9 +5,9 @@
 - **Lossless check**: a badge above the spectrogram says whether the spectrum reaches the top of the band or stops at an encoder's cut-off (with the bitrate that cut-off is typical of), and flags lossless files made from a lossy one, and high-sample-rate files converted up from 44.1/48 kHz. A hint from the spectrum, not proof.
 - **Peak and clipping**: a badge with the highest sample in dBFS and the clipped stretches (3 or more samples in a row at full scale); each one is marked in red above the spectrogram.
 - **Readout under the pointer**: time, frequency and level (dB) where the mouse is.
-- **Zoom**: drag over the spectrogram, across for time, up or down for frequency, diagonally for both; the stretch is recomputed at full detail from the samples in memory. Esc zooms out a step, ⌘0 shows the whole file.
+- **Zoom**: drag over the spectrogram, across for time, up or down for frequency, diagonally for both; the stretch is recomputed at full detail from the samples in memory. Esc (with no cursor) zooms out a step, ⌘0 shows the whole file.
 - **Logarithmic frequency scale** (⌘L, also in Settings), for bass and voice.
-- **Playback**: click the spectrogram to play from there, Space to play or pause; a playhead follows the sound.
+- **Playback**: Play in the bar (or Space) plays from the cursor, or from the start; a click on the spectrogram places the cursor, a double click plays from there, Esc stops and removes the cursor.
 - **Batch analysis** (⇧⌘O, or several files or a folder in Open or dropped on the window): a table with format, lossless check, peak and clips of every file; double-click a row to open it.
 - Studio Matte, like the suite's other pro tools: always dark, neutral greys, no system blue. A 40 pt bar takes the title bar's place (Open, Save, Help); Help and Settings in the same style, with neutral menus and steppers.
 - The saved PNG and `--render` use the same fixed greys as the window, whatever the system appearance.

@@ -140,13 +140,14 @@ struct Verdict: Equatable {
 
     /// Finds where the spectrum ends and how sharply: an encoder's low-pass drops tens of dB in a
     /// few hundred Hz, a recording's natural roll-off fades over kilohertz.
-    static func judge(_ p: Profile, codecName: String) -> Verdict {
-        var v = judgeKind(p, codecName: codecName)
+    /// nil when there is too little signal to judge (silence, a few milliseconds).
+    static func judge(_ p: Profile, codecName: String) -> Verdict? {
+        guard var v = judgeKind(p, codecName: codecName) else { return nil }
         v.lossless = isLossless(codecName)
         return v
     }
 
-    private static func judgeKind(_ p: Profile, codecName: String) -> Verdict {
+    private static func judgeKind(_ p: Profile, codecName: String) -> Verdict? {
         let nyq = p.nyquist
         guard nyq >= 15_000 else { return Verdict(kind: .limited, cutoff: nil, nyquist: nyq) }
         // Smoothed over about 300 Hz, so single tones don't count as an edge.
@@ -161,21 +162,26 @@ struct Verdict: Equatable {
         let ref = Profile(levels: s, nyquist: nyq).mean(2_000, 8_000)
         let top = Profile(levels: s, nyquist: nyq).mean(nyq * 0.95, nyq * 0.985)
         // Little difference between the music and the top of the band: full band.
+        if ref < -95 { return nil }
         if ref - top < 25 { return Verdict(kind: .fullBand, cutoff: nil, nyquist: nyq) }
-        // The edge: the highest frequency still above halfway between the two.
-        let half = (ref + top) / 2
+        // The edge: where the content really ends, the highest frequency still clearly above the
+        // floor at the top of the band. (Not halfway between music and floor: music that is very
+        // quiet up high would put the edge kilohertz below the real cliff.)
+        // Below about -125 dB is an encoder's or resampler's leftover, not music.
+        let floor = max(top + 12, -125)
         var edge = p.band(5_000)
-        for i in stride(from: p.band(nyq * 0.985), through: p.band(5_000), by: -1) where s[i] > half { edge = i; break }
+        for i in stride(from: p.band(nyq * 0.985), through: p.band(5_000), by: -1) where s[i] > floor { edge = i; break }
         let fc = p.frequency(edge)
-        // Sharpness: the drop over the next ~600 Hz above the edge, against the level below it.
-        let drop = at(max(0, fc - 600)) - at(min(nyq, fc + 600))
-        if drop >= 20, fc < nyq * 0.97 {
+        if fc >= nyq * 0.97 { return Verdict(kind: .fullBand, cutoff: nil, nyquist: nyq) }
+        // Sharp: a drop of 20 dB or more within about 1 kHz, or digital silence above the edge
+        // (an encoder's low-pass leaves almost nothing, around -135 dB; noise and old recordings don't).
+        let drop = at(max(0, fc - 500)) - at(min(nyq, fc + 500))
+        if drop >= 20 || top < -115 {
             // High sample rate cut near 20-24 kHz: a 44.1/48 kHz source converted up.
             if nyq > 24_500, fc >= 19_500 { return Verdict(kind: .upsampled, cutoff: fc, nyquist: nyq) }
             return Verdict(kind: isLossless(codecName) ? .lossySource : .cutOff, cutoff: fc, nyquist: nyq)
         }
-        // No sharp edge: if there is still signal near the top (an encoder leaves digital silence
-        // there, around -135 dB), the band is full, only quieter up high, as most music is.
+        // No sharp edge and signal near the top: the band is full, only quieter up high.
         if fc >= nyq * 0.9 || top > -120 { return Verdict(kind: .fullBand, cutoff: nil, nyquist: nyq) }
         return Verdict(kind: .rollOff, cutoff: fc, nyquist: nyq)
     }

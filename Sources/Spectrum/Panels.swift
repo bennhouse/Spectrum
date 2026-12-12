@@ -78,12 +78,13 @@ struct HelpView: View {
         ("s  S", "Change the audio stream."),
         ("u  U", "Change the upper limit of the dynamic range in dBFS."),
         ("w  W", "Change the DFT window size."),
-        ("Space", "Play or pause from the playhead."),
-        ("Esc", "Zoom out one step."),
+        ("Space", "Play or pause, from the cursor (or the start)."),
+        ("Esc", "Stop and remove the cursor; without one, zoom out."),
     ]
     private let mouse: [(String, String)] = [
         ("Hover", "Read the time, frequency and level under the pointer."),
-        ("Click", "Play from that point."),
+        ("Click", "Place the cursor there."),
+        ("Double-click", "Play from there."),
         ("Drag", "Zoom: across for time, up and down for frequency."),
     ]
 
@@ -131,7 +132,7 @@ struct HelpView: View {
                     Text(r.0)
                         .font(.system(size: TypeScale.body, design: .monospaced))
                         .foregroundStyle(Color.soft)
-                        .frame(width: 46, alignment: .leading)
+                        .frame(width: 100, alignment: .leading)
                     Text(r.1)
                         .font(.system(size: TypeScale.body))
                         .foregroundStyle(Color.strong)
