@@ -2,6 +2,8 @@
 
 # Spectrum
 
+**Status:** Stable · part of [Selfmade Utilities](https://github.com/bennhouse)
+
 Spectrum shows the spectrogram of an audio file: drop a file on the window, and you see which frequencies it holds over time and how loud they are. It is the classic way to tell a real lossless file from an upscaled MP3 (the cut-off around 16–20 kHz), to spot clipping, hum or noise.
 
 Spectrum is a native macOS version of [Spek](https://github.com/alexkay/spek) by Alexander Kojevnikov and contributors. It works the same way, with the same layout, keys and analysis; the window and icon follow the suite's Studio Matte style for pro tools (always dark, neutral greys), and it is much faster to start and to analyse a file.
